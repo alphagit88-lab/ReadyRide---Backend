@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Models\Vehicle;
 use App\Services\FcmNotificationService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class PaymentController extends Controller
 {
@@ -54,48 +55,25 @@ class PaymentController extends Controller
 
             $drivers = User::whereIn('id', $driverIds)->whereNotNull('start_date')->get();
 
-            $now = \Carbon\Carbon::now();
-            $todayDate = $now->toDateString();
-            $currentTime = $now->format('H:i:s');
-
             foreach ($drivers as $driver) {
                 $vehicle = $vehicles->where('driver_id', $driver->id)->first();
                 if (!$vehicle)
                     continue;
 
-                $startDate = \Carbon\Carbon::parse($driver->start_date);
-                if ($startDate->isFuture())
-                    continue;
-
-                for ($date = $startDate->copy(); $date->lte($now); $date->addDay()) {
-                    $dateString = $date->toDateString();
-
-                    if ($dateString === $todayDate) {
-                        if (!$driver->payment_time || $currentTime < $driver->payment_time) {
-                            continue;
-                        }
-                    }
-
-                    $hasPayment = $allPayments->where('driver_id', $driver->id)
-                        ->where('vehicle_id', $vehicle->id)
-                        ->where('payment_date', $dateString)
-                        ->isNotEmpty();
-
-                    if (!$hasPayment) {
-                        $allPayments->push((object) [
-                            'id' => 'past_due_' . $driver->id . '_' . $dateString,
-                            'vehicle_id' => $vehicle->id,
-                            'driver_id' => $driver->id,
-                            'company_id' => $user->id,
-                            'payment_date' => $dateString,
-                            'amount' => $vehicle->driver_payment_amount,
-                            'status' => 'past_due',
-                            'created_at' => $date->toDateTimeString(),
-                            'vehicle' => $vehicle,
-                            'driver' => $driver,
-                            'company' => $user,
-                        ]);
-                    }
+                foreach ($vehicle->unpaidDates($driver) as $dateString) {
+                    $allPayments->push((object) [
+                        'id' => 'past_due_' . $driver->id . '_' . $dateString,
+                        'vehicle_id' => $vehicle->id,
+                        'driver_id' => $driver->id,
+                        'company_id' => $user->id,
+                        'payment_date' => $dateString,
+                        'amount' => $vehicle->driver_payment_amount,
+                        'status' => 'past_due',
+                        'created_at' => $dateString . ' 00:00:00',
+                        'vehicle' => $vehicle,
+                        'driver' => $driver,
+                        'company' => $user,
+                    ]);
                 }
             }
         }
@@ -118,8 +96,10 @@ class PaymentController extends Controller
         }
 
         $request->validate([
-            'payment_date' => 'required|date',
-            'amount' => 'required|numeric',
+            'payment_date' => 'required_without:payment_dates|date',
+            'payment_dates' => 'array|max:60',
+            'payment_dates.*' => 'required|date',
+            'amount' => 'required|numeric', // for each day
             'slip' => 'nullable|file|mimes:jpg,jpeg,png,pdf|max:5120',
         ]);
 
@@ -128,34 +108,60 @@ class PaymentController extends Controller
             return response()->json(['message' => 'You are not assigned to any vehicle.'], 400);
         }
 
+        $payer = ['vehicle_id' => $vehicle->id, 'driver_id' => $user->id];
+        $dates = collect($request->payment_dates ?: [$request->payment_date])
+            ->map(fn($date) => \Carbon\Carbon::parse($date)->toDateString())
+            ->unique();
+
+        if ($dates->count() > 1 && in_array($vehicle->payment_frequency, ['weekly', 'monthly'])) {
+            return response()->json(['message' => 'Only daily payments can be paid for many days at once.'], 422);
+        }
+
+        $payments = $dates->map(function ($date) use ($payer, $vehicle, $user) {
+            // A date that already has its own payment keeps it; any other counts towards the next due date.
+            if (!Payment::where($payer)->where('payment_date', $date)->exists()) {
+                $date = $vehicle->dueDateFor($date, $user->start_date);
+            }
+
+            return Payment::firstOrNew($payer + ['payment_date' => $date]);
+        });
+
+        if ($approved = $payments->firstWhere('status', 'approved')) {
+            return response()->json(['message' => "The payment for {$approved->payment_date} is already approved."], 422);
+        }
+
         $slipPath = null;
         if ($request->hasFile('slip')) {
             $slipPath = $request->file('slip')->store('slips', 'public');
         }
 
-        $payment = Payment::firstOrNew([
-            'vehicle_id' => $vehicle->id,
-            'driver_id' => $user->id,
-            'payment_date' => $request->payment_date,
-        ]);
+        $now = now();
+        DB::transaction(function () use ($payments, $user, $request, $slipPath, $now) {
+            foreach ($payments as $payment) {
+                $payment->company_id = $user->company_id;
+                $payment->amount = $request->amount;
+                if ($slipPath) {
+                    $payment->slip_path = $slipPath;
+                }
+                $payment->status = 'pending';
+                $payment->updated_at = $now; // the app groups days paid for together by this time
+                $payment->save();
+            }
+        });
 
-        $payment->company_id = $user->company_id;
-        $payment->amount = $request->amount;
-        if ($slipPath) {
-            $payment->slip_path = $slipPath;
-        }
-        $payment->status = 'pending';
-        $payment->save();
+        $payment = $payments->first();
 
         // Send FCM notification to company
         if ($user->company_id) {
             $company = User::find($user->company_id);
             if ($company) {
+                $total = number_format($payments->sum('amount'), 2);
+                $days = $payments->count() > 1 ? " ({$payments->count()} days)" : '';
                 $fcm = new FcmNotificationService();
                 $fcm->sendToUser(
                     $company,
                     'New Payment Submitted',
-                    "{$user->name} submitted a payment of \${$request->amount} for {$vehicle->license_plate}",
+                    "{$user->name} submitted a payment of Rs. {$total}{$days} for {$vehicle->license_plate}",
                     [
                         'type' => 'payment_submitted',
                         'payment_id' => (string) $payment->id,
@@ -176,18 +182,33 @@ class PaymentController extends Controller
             return response()->json(['message' => 'Only companies can approve payments.'], 403);
         }
 
+        $request->validate([
+            'ids' => 'array',
+            'ids.*' => 'integer',
+        ]);
+
         $payment = Payment::where('company_id', $user->id)->with('driver')->findOrFail($id);
 
-        $payment->status = 'approved';
-        $payment->save();
+        // "ids" are the other days paid for together with this one.
+        $payments = Payment::where('company_id', $user->id)
+            ->where('driver_id', $payment->driver_id)
+            ->where('status', 'pending')
+            ->whereIn('id', $request->input('ids', []))
+            ->where('id', '!=', $payment->id)
+            ->get()
+            ->prepend($payment);
+
+        DB::transaction(fn() => $payments->each->update(['status' => 'approved']));
 
         // Send FCM notification to driver
         if ($payment->driver) {
+            $total = number_format($payments->sum('amount'), 2);
+            $paidFor = $payments->count() > 1 ? "{$payments->count()} days" : $payment->payment_date;
             $fcm = new FcmNotificationService();
             $fcm->sendToUser(
                 $payment->driver,
                 'Payment Approved ✓',
-                "Your payment of \${$payment->amount} for {$payment->payment_date} has been approved!",
+                "Your payment of Rs. {$total} for {$paidFor} has been approved!",
                 [
                     'type' => 'payment_approved',
                     'payment_id' => (string) $payment->id,
@@ -211,7 +232,7 @@ class PaymentController extends Controller
             return response()->json(['is_assigned' => false]);
         }
 
-        $date = $request->query('date', date('Y-m-d'));
+        $date = $vehicle->dueDateFor($request->query('date', now()->toDateString()), $user->start_date);
 
         $payment = Payment::where('driver_id', $user->id)
             ->where('vehicle_id', $vehicle->id)
@@ -221,7 +242,7 @@ class PaymentController extends Controller
         return response()->json([
             'is_assigned' => true,
             'vehicle' => $vehicle,
-            'has_paid_today' => $payment ? true : false,
+            'has_paid_today' => $payment && $payment->status !== 'past_due',
             'payment' => $payment,
             'amount_due' => $vehicle->driver_payment_amount,
         ]);

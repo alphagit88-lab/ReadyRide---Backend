@@ -9,6 +9,7 @@ use App\Http\Controllers\PaymentController;
 use App\Http\Controllers\DriverDocumentController;
 use App\Http\Controllers\SettingsController;
 use App\Http\Controllers\NotificationController;
+use App\Models\User;
 
 Route::post('/login', [AuthController::class, 'login']);
 // Route::post('/register', [AuthController::class, 'register']);
@@ -29,6 +30,10 @@ Route::middleware('auth.api_token')->group(function () {
     // Update FCM token
     Route::put('/user/fcm-token', function (Request $request) {
         $request->validate(['fcm_token' => 'required|string']);
+        User::where('fcm_token', $request->fcm_token)
+            ->where('id', '!=', $request->user()->id)
+            ->update(['fcm_token' => null]);
+
         $request->user()->update(['fcm_token' => $request->fcm_token]);
         return response()->json(['message' => 'FCM token updated.']);
     });
