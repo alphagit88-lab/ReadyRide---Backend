@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Payment;
+use App\Models\User;
 use App\Models\Vehicle;
 use Illuminate\Http\Request;
 
@@ -19,7 +21,8 @@ class VehicleController extends Controller
             'license_plate' => 'required|string',
             'vehicle_type' => 'nullable|string|in:bike,car,threewheeler,van,other',
             'driver_id' => 'nullable|exists:users,id',
-            'driver_payment_amount' => 'nullable|numeric'
+            'driver_payment_amount' => 'nullable|numeric',
+            'payment_frequency' => 'sometimes|in:daily,weekly,monthly',
         ]);
 
         $validated['company_id'] = auth()->id();
@@ -39,8 +42,24 @@ class VehicleController extends Controller
             'license_plate' => 'sometimes|required|string',
             'vehicle_type' => 'nullable|string|in:bike,car,threewheeler,van,other',
             'driver_id' => 'nullable|exists:users,id',
-            'driver_payment_amount' => 'nullable|numeric'
+            'driver_payment_amount' => 'nullable|numeric',
+            'payment_frequency' => 'sometimes|in:daily,weekly,monthly',
         ]);
+
+        $driver = User::find($vehicle->driver_id);
+        if ($driver && ($validated['payment_frequency'] ?? $vehicle->payment_frequency) !== $vehicle->payment_frequency) {
+            // Unpaid dates are worked out from the current type, so save them before it changes.
+            foreach ($vehicle->unpaidDates($driver) as $date) {
+                Payment::create([
+                    'vehicle_id' => $vehicle->id,
+                    'driver_id' => $driver->id,
+                    'company_id' => $vehicle->company_id,
+                    'payment_date' => $date,
+                    'amount' => $vehicle->driver_payment_amount,
+                    'status' => 'past_due',
+                ]);
+            }
+        }
 
         $vehicle->update($validated);
         return response()->json($vehicle);

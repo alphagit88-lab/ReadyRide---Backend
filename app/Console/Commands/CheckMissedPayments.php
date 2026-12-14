@@ -37,6 +37,10 @@ class CheckMissedPayments extends Command
         $fcm = new FcmNotificationService();
 
         foreach ($dueDrivers as $driver) {
+            if (!$driver->assignedVehicle->isPaymentDue($todayStr, $driver->start_date)) {
+                continue;
+            }
+
             // Check if driver already submitted a payment today
             $paid = Payment::where('driver_id', $driver->id)
                 ->where('payment_date', $todayStr)
@@ -63,15 +67,13 @@ class CheckMissedPayments extends Command
             $driverBody = "You haven't submitted today's payment yet. Please do it now.";
             $driverSent = $fcm->sendToUser($driver, $driverTitle, $driverBody, ['type' => 'missed_payment']);
 
-            if ($driverSent) {
-                Notification::create([
-                    'user_id' => $driver->id,
-                    'type' => 'missed_payment',
-                    'title' => $driverTitle,
-                    'body' => $driverBody,
-                    'data' => ['type' => 'missed_payment'],
-                ]);
-            }
+            Notification::create([
+                'user_id' => $driver->id,
+                'type' => 'missed_payment',
+                'title' => $driverTitle,
+                'body' => $driverBody,
+                'data' => ['type' => 'missed_payment'],
+            ]);
 
             // Notify their company
             if ($driver->company_id) {
